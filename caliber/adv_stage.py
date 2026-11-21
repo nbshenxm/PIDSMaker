@@ -35,8 +35,11 @@ def stage(m, cache):
     # newest word2vec of the dataset, as an earlier version did, can pair the frozen weights with
     # another configuration's features; Velox and Orthrus featurize differently.)
     from caliber.pidsmaker_bridge import load_cfg
-    w2v = os.path.join(load_cfg(m["argv"]).featurization._model_dir, "word2vec.model")
-    if not os.path.exists(w2v):
+    cfg = load_cfg(m["argv"])
+    w2v = os.path.join(cfg.featurization._model_dir, "word2vec.model")
+    # detectors with a fixed (untrained) featurizer, e.g. Kairos's hierarchical hashing, have no model
+    # to freeze: only the GNN weights are staged
+    if "word2vec" in str(cfg.featurization.used_method) and not os.path.exists(w2v):
         raise FileNotFoundError(w2v)
     dst = os.path.join(WEIGHTS_ROOT, m["system"], m["dataset"], f"seed{m['seed']}")
     os.makedirs(dst, exist_ok=True)
