@@ -86,6 +86,10 @@ DILUTE_MODE = os.environ.get("CALIBER_DILUTE_MODE", "below")   # padding novelty
 _ATTACK_MASK = None                                       # set by stream() when DILUTE > 0
 NOV_STAT = os.environ.get("CALIBER_NOV_STAT", "signmax")
 COMBINE = os.environ.get("CALIBER_COMBINE", "lse")      # "lse" (rev. 8) or "sum" (rev. 7)
+# B_STAT (exploration, 2026-11-21): "max" (default: b is the unit's most surprising edge) or "signmax"
+# (b is the larger of that and a multilevel sign test over the unit's deduplicated interactions on the
+# plain(+density) decoder's edge surprise, calibrated and recalibrated as for novelty)
+B_STAT = os.environ.get("CALIBER_B_STAT", "max")
 
 
 def model_view(b, nov):
@@ -269,6 +273,8 @@ def _variant():
         key += f"|dil{DILUTE:g}" + ("" if DILUTE_MODE == "below" else f"|{DILUTE_MODE}")
     if B_SRC != "base":
         key += f"|b{B_SRC}"
+    if B_STAT != "max":
+        key += f"|bs{B_STAT}"
     return "_" + hashlib.md5(key.encode()).hexdigest()[:8]
 
 
@@ -520,6 +526,17 @@ def _score(seeds, A, P, plain_v, plain_t, rv, rt, uv, ut, rar):
     fb = tail_fn(bv_all.values)
     b_v = fb(np.nan_to_num(bv_all.reindex(uv.index).values, nan=-1e9))
     b_t = fb(np.nan_to_num(bt_all.reindex(ut.index).values, nan=-1e9))
+    if B_STAT == "signmax":
+        qplv = sum(P["val"][s]["q"] for s in seeds) / sum(P["val"][s]["n"] for s in seeds)
+        qplt = sum(P["test"][s]["q"] for s in seeds) / sum(P["test"][s]["n"] for s in seeds)
+        allv, allt = np.ones(len(rv), bool), np.ones(len(rt), bool)
+        thr = {L: np.quantile(qplv, L) for L in LEVELS}
+        mv = _mlv(_sign_counts(rv, allv, qplv, thr).reindex(uv.index).fillna(0))
+        mt = _mlv(_sign_counts(rt, allt, qplt, thr).reindex(ut.index).fillna(0))
+        fq = tail_fn(mv)
+        cv, ct = np.maximum(b_v, fq(mv)), np.maximum(b_t, fq(mt))
+        fbb = tail_fn(cv)
+        b_v, b_t = fbb(cv), fbb(ct)
     # model evidence once + environment evidence (combine); r is its validation tail (same order)
     F_v, F_t = combine(b_v, n_v, rar[0]), combine(b_t, n_t, rar[1])
     fF = tail_fn(F_v)
