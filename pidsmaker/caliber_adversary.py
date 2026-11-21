@@ -163,11 +163,28 @@ def _save(cfg, ctx):
            "borrower": ctx["borrower"][1] if ctx["borrower"] else None,
            "guide_labels": ctx.get("guide_labels"),
            "guide_procs": len(ctx["guide_procs"]) if ctx.get("guide_procs") else 0,
-           "hosts": sorted(int(h) for h in ctx.get("hosts_used", ()))}
+           "hosts": sorted(int(h) for h in ctx.get("hosts_used", ())),
+           # per host, the windows in which it issued attack events (merged HOST_BUCKET buckets):
+           # the host counts as attack ground truth only there, not for its whole benign activity
+           "host_windows": {str(h): _merge(b) for h, b in ctx.get("host_ev", {}).items()}}
     if ctx["borrower"] and ctx.get("labels"):
         rec["borrower_label"] = ctx["labels"].get(str(ctx["borrower"][1]))
     with open(os.path.join(d, "adversary.json"), "w", encoding="utf-8") as f:
         json.dump(rec, f, indent=1)
+
+
+HOST_BUCKET = 10 * 60 * 10**9
+
+
+def _merge(buckets):
+    """sorted bucket indices -> [[start_ns, end_ns], ...] of consecutive runs"""
+    out = []
+    for b in sorted(buckets):
+        if out and b * HOST_BUCKET <= out[-1][1]:
+            out[-1][1] = (b + 1) * HOST_BUCKET
+        else:
+            out.append([b * HOST_BUCKET, (b + 1) * HOST_BUCKET])
+    return out
 
 
 def _syn(ctx, src, dst, op, t):
@@ -291,9 +308,9 @@ def transform(cfg, rows, date):
             # per-action hosting: the attack process's side of the event is issued by the host
             h = _host(ctx, "out", op, dst) if src in procs else _host(ctx, "in", op, src)
             if h is not None:
-                if h[1] not in ctx["hosts_used"]:
-                    ctx["hosts_used"].add(h[1])
-                    _save(cfg, ctx)
+                ctx.setdefault("host_ev", {}).setdefault(h[1], set()).add(int(t) // HOST_BUCKET)
+                ctx["host_dirty"] = True
+                ctx["hosts_used"].add(h[1])
                 if src in procs:
                     src_node, src = h
                 else:
@@ -313,6 +330,9 @@ def transform(cfg, rows, date):
             if spec.get("borrow") and ctx["borrower"] is not None:
                 src_node, src = ctx["borrower"]
         out.append((src_node, src, op, dst_node, dst, ev, t, _id))
+    if ctx.get("host_dirty"):                     # record hosts and their attack windows per chunk
+        ctx["host_dirty"] = False
+        _save(cfg, ctx)
     if ctx["prime_rows"]:
         lo, hi = rows[0][6], rows[-1][6]
         extra = [p for p in ctx["prime_rows"] if lo <= p[6] <= hi]

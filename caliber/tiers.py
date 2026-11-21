@@ -512,10 +512,15 @@ def unit_attacks(node, t, idx, attacks, slack_ns=HOUR):
     attacks) are credited only to the attack running at the time."""
     from caliber.pilot import LABEL_PAD_NS
     sets = [set(a["nids"]) for a in attacks]
+
+    def in_host_window(a, n, ti):          # hosting evasions: a host counts only in its windows
+        ws = a.get("node_windows", {}).get(int(n))
+        return ws is None or any(w0 - LABEL_PAD_NS <= ti <= w1 + slack_ns for w0, w1 in ws)
     out = {}
     for i in idx:
         out[i] = [k for k, a in enumerate(attacks) if node[i] in sets[k]
-                  and a["start_ns"] - LABEL_PAD_NS <= t[i] <= a["end_ns"] + slack_ns]
+                  and a["start_ns"] - LABEL_PAD_NS <= t[i] <= a["end_ns"] + slack_ns
+                  and in_host_window(a, node[i], t[i])]
     return out
 
 
@@ -561,7 +566,10 @@ def _with_borrower(labels, manifest, artifact_dir):
         if spec.get("host") and rec.get("spec") == spec:
             # per-action hosting: every benign process the attacker drove is compromised
             hs = set(int(h) for h in rec.get("hosts", []))
-            labels = dict(labels, attacks=[dict(a, nids=sorted(set(a["nids"]) | hs))
+            # with recorded windows (hv >= 3) a host counts only while it issued attack events
+            nw = {int(h): [tuple(w) for w in ws] for h, ws in rec.get("host_windows", {}).items()}
+            labels = dict(labels, attacks=[dict(a, nids=sorted(set(a["nids"]) | hs),
+                                                **({"node_windows": nw} if nw else {}))
                                            for a in labels["attacks"]])
             labels["malicious_nids"] = sorted(set(labels["malicious_nids"]) | hs)
             print(f"  {len(hs)} host processes added to the ground truth")

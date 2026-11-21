@@ -160,8 +160,18 @@ def unit_labels(tbl, unit, labels, ew_tbl=None):
         t0, t1 = tbl["t0"].values, tbl["t1"].values
         y = np.zeros(len(tbl), bool)
         for a in labels["attacks"]:
-            y |= (np.isin(nodes, a["nids"]) & (t1 >= a["start_ns"] - LABEL_PAD_NS)
-                  & (t0 <= a["end_ns"] + LABEL_PAD_NS))
+            m = (np.isin(nodes, a["nids"]) & (t1 >= a["start_ns"] - LABEL_PAD_NS)
+                 & (t0 <= a["end_ns"] + LABEL_PAD_NS))
+            # hosting evasions: a benign host process counts only in the windows in which it
+            # issued attack events (caliber_adversary host_windows), not for all its activity
+            for h, ws in a.get("node_windows", {}).items():
+                sel = m & (nodes == h)
+                if sel.any():
+                    ok = np.zeros(len(nodes), bool)
+                    for w0, w1 in ws:
+                        ok |= (t1 >= w0 - LABEL_PAD_NS) & (t0 <= w1 + LABEL_PAD_NS)
+                    m &= ~sel | ok
+            y |= m
         return y
     if unit == "window":
         y_ew = unit_labels(ew_tbl, "entity_window", labels)
