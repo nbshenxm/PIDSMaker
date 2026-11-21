@@ -26,6 +26,14 @@ host can perform; nothing deletes or edits recorded events of other principals.
       file label it touches with the lowest loss, and its best-predicted (relation, target)
       actions. With a guide, rename uses these labels, borrow injects into the busiest process
       of that program, and dilute/prime pad with its actions instead of reads of frequent files.
+  --adversary='{"host": "/path/hosts.json", "host_mode": "freq" | "loss", ...}'
+      Per-action hosting (caliber_smoke/hosts_build.py). Every attack event is issued from the
+      benign program that, on the benign validation days, performs that action (direction,
+      relation, type of the other endpoint) most often ("freq": living off the land, the action
+      looks common in the environment) or whose such events the frozen detector predicts best
+      ("loss": detector-guided mimicry, per action). The attacker injects into / drives that
+      program; the busiest benign instance of the program on the test day is used, and every
+      instance used joins the attack's ground truth (as the borrower does).
 Keys can be combined. The spec enters the construction hash only when set (pipeline.py).
 """
 
@@ -124,6 +132,13 @@ def prepare(cfg, indexid2msg):
         ctx["guide_labels"] = [guide.get("proc_label"), guide.get("file_label")]
         log(f"[adversary] guide proc={guide['proc_label']!r} file={guide.get('file_label')!r} "
             f"actions={len(acts)} guide_procs={len(ctx['guide_procs'])}")
+    ctx["host_table"], ctx["hostmap"], ctx["hosts_used"] = None, None, set()
+    if spec.get("host"):
+        with open(spec["host"], encoding="utf-8") as f:
+            tab = json.load(f)
+        mode = spec.get("host_mode", "freq")
+        ctx["host_table"] = {"map": tab[mode], "fallback": tab["fallback"][mode]}
+        log(f"[adversary] host table mode={mode} keys={len(tab[mode])} fallback={tab['fallback'][mode]}")
     ctx["prime_rows"] = _priming_rows(ctx, spec.get("prime", 0))
     log(f"[adversary] spec={spec} renamed={renamed} attack_procs={len(attack_procs)} "
         f"benign_file_pool={len(ctx['files'])} priming_events={len(ctx['prime_rows'])}")
@@ -147,7 +162,8 @@ def _save(cfg, ctx):
            "attack_procs": len(ctx["attack_procs"]), "synthetic_events": ctx["n_syn"],
            "borrower": ctx["borrower"][1] if ctx["borrower"] else None,
            "guide_labels": ctx.get("guide_labels"),
-           "guide_procs": len(ctx["guide_procs"]) if ctx.get("guide_procs") else 0}
+           "guide_procs": len(ctx["guide_procs"]) if ctx.get("guide_procs") else 0,
+           "hosts": sorted(int(h) for h in ctx.get("hosts_used", ()))}
     if ctx["borrower"] and ctx.get("labels"):
         rec["borrower_label"] = ctx["labels"].get(str(ctx["borrower"][1]))
     with open(os.path.join(d, "adversary.json"), "w", encoding="utf-8") as f:
@@ -180,6 +196,44 @@ def _in_attack(ctx, t):
     return any(s <= t <= e for s, e in ctx["attacks"])
 
 
+def _resolve_hosts(ctx, rows):
+    """Map every host-table entry to a concrete benign process (uuid, index id): for a program
+    path, its busiest instance among this chunk's benign process endpoints; for a node id, that
+    node. Entries that resolve to nothing use the mode's fallback program."""
+    gt, labels = ctx["gt"], ctx["labels"]
+    cnt, uuid = Counter(), {}
+    for r in rows:
+        for nu, ni in ((r[0], r[1]), (r[3], r[4])):
+            if ni not in gt and ni in labels and labels[ni][0] == "subject":
+                cnt[ni] += 1
+                uuid[ni] = nu
+    best = {}
+    for ni, c in cnt.most_common():
+        best.setdefault(_path_of(labels[ni][1]), ni)
+
+    def res(e):
+        if e is None:
+            return None
+        if "node" in e:
+            ni = str(e["node"])
+            return (uuid[ni], ni) if ni in uuid else None
+        ni = best.get(e.get("label"))
+        return (uuid[ni], ni) if ni is not None else None
+    fb = res(ctx["host_table"]["fallback"])
+    if fb is None and cnt:
+        ni = cnt.most_common(1)[0][0]
+        fb = (uuid[ni], ni)
+    ctx["hostmap"] = {k: (res(e) or fb) for k, e in ctx["host_table"]["map"].items()}
+    ctx["host_fb"] = fb
+
+
+def _host(ctx, direction, op, other):
+    t = ctx["labels"].get(other, ["?"])[0]
+    hm = ctx["hostmap"]
+    flip = "in" if direction == "out" else "out"
+    return hm.get(f"{direction}|{op}|{t}") or hm.get(f"{flip}|{op}|{t}") or ctx["host_fb"]
+
+
 def transform(cfg, rows, date):
     """Transform one time-ordered chunk of event rows of `date` (8-tuples as in event_table)."""
     ctx = _CTX
@@ -194,11 +248,26 @@ def transform(cfg, rows, date):
         if cnt:
             ctx["borrower"] = cnt.most_common(1)[0][0]       # (node uuid, index id)
             _save(cfg, ctx)
+    if ctx["host_table"] is not None and ctx["hostmap"] is None:
+        _resolve_hosts(ctx, rows)
     out = []
     n_dil = int(spec.get("dilute", 0) or 0)
     for r in rows:
         src_node, src, op, dst_node, dst, ev, t, _id = r
         attack_edge = (src in gt or dst in gt) and _in_attack(ctx, t)
+        if attack_edge and ctx["hostmap"] is not None and (src in procs or dst in procs):
+            # per-action hosting: the attack process's side of the event is issued by the host
+            h = _host(ctx, "out", op, dst) if src in procs else _host(ctx, "in", op, src)
+            if h is not None:
+                if h[1] not in ctx["hosts_used"]:
+                    ctx["hosts_used"].add(h[1])
+                    _save(cfg, ctx)
+                if src in procs:
+                    src_node, src = h
+                else:
+                    dst_node, dst = h
+            out.append((src_node, src, op, dst_node, dst, ev, t, _id))
+            continue
         if attack_edge and src in procs:            # an attack process acts
             acts = ctx["actions"]
             if spec.get("guide") and spec.get("borrow") and ctx["borrower"] is not None:

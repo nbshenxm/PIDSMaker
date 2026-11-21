@@ -551,13 +551,21 @@ def _with_borrower(labels, manifest, artifact_dir):
     if "--adversary" not in argv:
         return labels
     spec = json.loads(argv[argv.index("--adversary") + 1])
-    if not spec.get("borrow"):
+    if not spec.get("borrow") and not spec.get("host"):
         return labels
     import glob
     for p in glob.glob(os.path.join(artifact_dir, "construction", manifest["dataset"],
                                     "construction", "*", "adversary.json")):
         with open(p, encoding="utf-8") as f:
             rec = json.load(f)
+        if spec.get("host") and rec.get("spec") == spec:
+            # per-action hosting: every benign process the attacker drove is compromised
+            hs = set(int(h) for h in rec.get("hosts", []))
+            labels = dict(labels, attacks=[dict(a, nids=sorted(set(a["nids"]) | hs))
+                                           for a in labels["attacks"]])
+            labels["malicious_nids"] = sorted(set(labels["malicious_nids"]) | hs)
+            print(f"  {len(hs)} host processes added to the ground truth")
+            return labels
         if rec.get("spec") == spec and rec.get("borrower") is not None:
             b = int(rec["borrower"])
             labels = dict(labels, attacks=[dict(a, nids=sorted(set(a["nids"]) | {b}))
