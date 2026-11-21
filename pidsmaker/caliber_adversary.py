@@ -197,34 +197,66 @@ def _in_attack(ctx, t):
 
 
 def _resolve_hosts(ctx, rows):
-    """Map every host-table entry to a concrete benign process (uuid, index id): for a program
-    path, its busiest instance among this chunk's benign process endpoints; for a node id, that
-    node. Entries that resolve to nothing use the mode's fallback program."""
+    """Map every host-table entry to a concrete benign process (uuid, index id), from the first
+    test-day chunk and the label table (construction uses index ids only; the uuid is kept when
+    seen). Per action key, in order: the table's program, if active on the test day (its busiest
+    instance); else the benign process that performs that same action most on the test day (living
+    off the land on the day itself); else the table's program from the label table. The fallback for
+    keys absent from the table follows the same order with the table's fallback program."""
     gt, labels = ctx["gt"], ctx["labels"]
-    cnt, uuid = Counter(), {}
+    cnt, uuid, keycnt = Counter(), {}, {}
     for r in rows:
-        for nu, ni in ((r[0], r[1]), (r[3], r[4])):
+        for side, (nu, ni), (_, oi) in (("out", (r[0], r[1]), (r[3], r[4])), ("in", (r[3], r[4]), (r[0], r[1]))):
             if ni not in gt and ni in labels and labels[ni][0] == "subject":
                 cnt[ni] += 1
                 uuid[ni] = nu
+                k = f"{side}|{r[2]}|{labels.get(oi, ['?'])[0]}"
+                keycnt.setdefault(k, Counter())[ni] += 1
     best = {}
     for ni, c in cnt.most_common():
         best.setdefault(_path_of(labels[ni][1]), ni)
+    any_inst = {}
+    for ni, (t, lab) in labels.items():
+        if t == "subject" and ni not in gt:
+            any_inst.setdefault(_path_of(lab), ni)
+    hv = int(ctx["spec"].get("hv", 1))
 
-    def res(e):
+    def node(ni):
+        return (uuid.get(ni, f"host-{ni}"), ni)
+
+    def active(e):
         if e is None:
             return None
         if "node" in e:
             ni = str(e["node"])
-            return (uuid[ni], ni) if ni in uuid else None
+            return node(ni) if ni in uuid else None
         ni = best.get(e.get("label"))
-        return (uuid[ni], ni) if ni is not None else None
-    fb = res(ctx["host_table"]["fallback"])
-    if fb is None and cnt:
-        ni = cnt.most_common(1)[0][0]
-        fb = (uuid[ni], ni)
-    ctx["hostmap"] = {k: (res(e) or fb) for k, e in ctx["host_table"]["map"].items()}
-    ctx["host_fb"] = fb
+        return node(ni) if ni is not None else None
+
+    def day_host(k):
+        c = keycnt.get(k)
+        return node(c.most_common(1)[0][0]) if c else None
+
+    def table(e):
+        if e is None:
+            return None
+        if "node" in e:
+            ni = str(e["node"])
+            return node(ni) if ni in labels and ni not in gt else None
+        ni = any_inst.get(e.get("label"))
+        return node(ni) if ni is not None else None
+    busiest = node(cnt.most_common(1)[0][0]) if cnt else None
+    if hv < 2:                                  # first version (first-chunk resolution only)
+        fb = active(ctx["host_table"]["fallback"]) or busiest
+        ctx["hostmap"] = {k: (active(e) or fb) for k, e in ctx["host_table"]["map"].items()}
+        ctx["host_fb"] = fb
+        return
+    fbe = ctx["host_table"]["fallback"]
+    ctx["hostmap"] = {k: (active(e) or day_host(k) or table(e) or active(fbe) or busiest)
+                      for k, e in ctx["host_table"]["map"].items()}
+    for k in keycnt:                            # keys the table lacks: the day's own host
+        ctx["hostmap"].setdefault(k, day_host(k))
+    ctx["host_fb"] = active(fbe) or table(fbe) or busiest
 
 
 def _host(ctx, direction, op, other):
