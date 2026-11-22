@@ -98,6 +98,7 @@ def get_default_cfg(args):
     # CALIBER leave-one-day-out (see set_dataset_cfg). Stored on cfg because
     # set_dataset_cfg is re-run by update_task_paths_to_restart during the pipeline.
     cfg._holdout_train_day = getattr(args, "holdout_train_day", "") or ""
+    cfg._contaminate_day = getattr(args, "contaminate_day", "") or ""
 
     # Dataset: we simply create variables for all configurations described in the dict
     set_dataset_cfg(cfg, args.dataset)
@@ -136,6 +137,17 @@ def set_dataset_cfg(cfg, dataset):
                              f"{cfg.dataset.name}: {cfg.dataset.train_dates}")
         cfg.dataset.train_dates = [d for d in cfg.dataset.train_dates if d != holdout]
         cfg.dataset.val_dates = sorted(list(cfg.dataset.val_dates) + [holdout])
+    # CALIBER training-time contamination: an attacker already present while the detector trains
+    # (dwell time). Move one attack test day into the training split; the model learns that day's
+    # attack as benign and is tested on the remaining days (the technique repeats on CADETS-E3 and
+    # THEIA-E3). train_dates is part of the construction hash.
+    contam = cfg.get("_contaminate_day", "") if hasattr(cfg, "get") else ""
+    if contam:
+        if contam not in cfg.dataset.test_dates:
+            raise ValueError(f"--contaminate_day {contam} is not a test day of "
+                             f"{cfg.dataset.name}: {cfg.dataset.test_dates}")
+        cfg.dataset.test_dates = [d for d in cfg.dataset.test_dates if d != contam]
+        cfg.dataset.train_dates = sorted(list(cfg.dataset.train_dates) + [contam])
 
 
 def get_runtime_required_args(return_unknown_args=False, args=None):
@@ -226,6 +238,10 @@ def get_runtime_required_args(return_unknown_args=False, args=None):
     parser.add_argument(
         "--holdout_train_day", default="",
         help="CALIBER leave-one-day-out: move this training date into the validation split.",
+    )
+    parser.add_argument(
+        "--contaminate_day", default="",
+        help="CALIBER training-time contamination: move this attack test date into the training split.",
     )
     parser.add_argument(
         "--test_mode",
