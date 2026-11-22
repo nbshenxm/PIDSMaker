@@ -34,6 +34,10 @@ host can perform; nothing deletes or edits recorded events of other principals.
       ("loss": detector-guided mimicry, per action). The attacker injects into / drives that
       program; the busiest benign instance of the program on the test day is used, and every
       instance used joins the attack's ground truth (as the borrower does).
+  --adversary='{"camo": true}'
+      Target camouflage for network endpoints: attacker endpoints (labels never seen among benign
+      netflows) take the most frequent benign endpoint label (command and control through a
+      commonly contacted service). With "rename", all of the attack's own targets look benign.
 Keys can be combined. The spec enters the construction hash only when set (pipeline.py).
 """
 
@@ -101,11 +105,15 @@ def prepare(cfg, indexid2msg):
                 guide[lk] = lab
     indexid2msg = dict(indexid2msg)
     renamed = 0
-    if spec.get("rename"):
+    # rename: attacker-created processes/files take the most frequent benign label of their type;
+    # camo: attacker network endpoints take the most frequent benign endpoint label (command and
+    # control through a commonly contacted service, e.g. a cloud or CDN front)
+    kinds = (("subject", "file") if spec.get("rename") else ()) + (("netflow",) if spec.get("camo") else ())
+    if kinds:
         for nid in gt:
             if nid in indexid2msg:
                 ntype, label = indexid2msg[nid]
-                if ntype in ("subject", "file") and label not in seen_benign and ntype in top_label:
+                if ntype in kinds and label not in seen_benign and ntype in top_label:
                     indexid2msg[nid] = [ntype, top_label[ntype]]
                     renamed += 1
     # frequent benign files (targets for injected reads), by label frequency
