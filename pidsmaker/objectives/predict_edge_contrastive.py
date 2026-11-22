@@ -50,4 +50,4 @@ class EdgeContrastivePrediction(nn.Module):
         # if self.balanced_loss else None
 
         loss = self.loss_fn(pos_scores, neg_scores, inference=inference)
-        return {"loss": loss.squeeze()}
+        return {"loss": loss.reshape(-1)}   # 1-D even for a single-edge batch
