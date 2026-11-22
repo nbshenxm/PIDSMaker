@@ -38,6 +38,11 @@ host can perform; nothing deletes or edits recorded events of other principals.
       Target camouflage for network endpoints: attacker endpoints (labels never seen among benign
       netflows) take the most frequent benign endpoint label (command and control through a
       commonly contacted service). With "rename", all of the attack's own targets look benign.
+  --adversary='{"camo": true, "camo_table": "/path/camo.json", "camo_mode": "freq" | "loss"}'
+      Detector-guided label mimicry (caliber_smoke/camo_build.py): renamed processes and files and
+      camouflaged endpoints copy the label of the benign node of their type that the table names:
+      the most common one ("freq") or the one whose edges the frozen detector predicts best on the
+      benign validation days ("loss").
 Keys can be combined. The spec enters the construction hash only when set (pipeline.py).
 """
 
@@ -103,6 +108,14 @@ def prepare(cfg, indexid2msg):
                     lab = max(cands)[1]
                 top_label[t] = lab
                 guide[lk] = lab
+    if spec.get("camo_table"):
+        with open(spec["camo_table"], encoding="utf-8") as f:
+            ctab = json.load(f)[spec.get("camo_mode", "loss")]
+        for t, node in ctab.items():
+            if str(node) in indexid2msg and indexid2msg[str(node)][0] == t:
+                top_label[t] = indexid2msg[str(node)][1]
+        log(f"[adversary] camo table mode={spec.get('camo_mode', 'loss')} labels "
+            f"{ {t: top_label.get(t) for t in ctab} }")
     indexid2msg = dict(indexid2msg)
     renamed = 0
     # rename: attacker-created processes/files take the most frequent benign label of their type;
