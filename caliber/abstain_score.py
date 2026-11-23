@@ -170,6 +170,10 @@ def density_runs(artifact_dir, system, dataset):
         argv = m.get("argv", [])
         if "--density" not in argv or not m.get("test_epochs") or "--adversary" in argv:
             continue
+        # runs that change the detector (training objective) or its training data are not the
+        # standard detector of a seed (explorations: eval_joint.py, eval_contam.py select them)
+        if any(a.startswith("--training.decoder.used_methods") for a in argv) or "--contaminate_day" in argv:
+            continue
         sp = argv[argv.index("--abstain") + 1].replace(" ", "") if "--abstain" in argv else "none"
         out.setdefault(sp, {}).setdefault(m["seed"], m)
     return out
