@@ -43,6 +43,12 @@ host can perform; nothing deletes or edits recorded events of other principals.
       camouflaged endpoints copy the label of the benign node of their type that the table names:
       the most common one ("freq") or the one whose edges the frozen detector predicts best on the
       benign validation days ("loss").
+  --adversary='{"rehearse": h}'
+      Novelty laundering by rehearsal: every event of an attack process is also issued h hours earlier
+      (a copy with its own event id), so that the attack's own interactions already appear in the
+      entity's history beyond CALIBER's 24 h lookback. Built once from the database, because
+      construction reads one day at a time; copies land only on test days (a copy that would fall on an
+      unrecorded or validation day is dropped; adversary.json records how many landed).
 Keys can be combined. The spec enters the construction hash only when set (pipeline.py).
 """
 
@@ -161,6 +167,8 @@ def prepare(cfg, indexid2msg):
         ctx["host_table"] = {"map": tab[mode], "fallback": tab["fallback"][mode]}
         log(f"[adversary] host table mode={mode} keys={len(tab[mode])} fallback={tab['fallback'][mode]}")
     ctx["prime_rows"] = _priming_rows(ctx, spec.get("prime", 0))
+    ctx["rehearse_rows"] = _rehearsal_rows(cfg, ctx, spec.get("rehearse", 0))
+    ctx["n_rehearsed"] = 0
     log(f"[adversary] spec={spec} renamed={renamed} attack_procs={len(attack_procs)} "
         f"benign_file_pool={len(ctx['files'])} priming_events={len(ctx['prime_rows'])}")
     if not attack_procs and not renamed:
@@ -187,7 +195,8 @@ def _save(cfg, ctx):
            "hosts": sorted(int(h) for h in ctx.get("hosts_used", ())),
            # per host, the windows in which it issued attack events (merged HOST_BUCKET buckets):
            # the host counts as attack ground truth only there, not for its whole benign activity
-           "host_windows": {str(h): _merge(b) for h, b in ctx.get("host_ev", {}).items()}}
+           "host_windows": {str(h): _merge(b) for h, b in ctx.get("host_ev", {}).items()},
+           "rehearsal_copies": len(ctx.get("rehearse_rows") or ()), "rehearsal_landed": ctx.get("n_rehearsed", 0)}
     if ctx["borrower"] and ctx.get("labels"):
         rec["borrower_label"] = ctx["labels"].get(str(ctx["borrower"][1]))
     with open(os.path.join(d, "adversary.json"), "w", encoding="utf-8") as f:
@@ -227,6 +236,35 @@ def _priming_rows(ctx, hours):
                 op, dst = acts[i % len(acts)]
                 rows.append(_syn(ctx, p, dst, op, t))
     rows.sort(key=lambda r: r[6])
+    return rows
+
+
+def _rehearsal_rows(cfg, ctx, hours):
+    """Copies of the attack processes' own events, `hours` earlier (see 'rehearse')."""
+    if not hours or not ctx["attack_procs"]:
+        return []
+    from pidsmaker.utils.utils import init_database_connection, log
+    from pidsmaker.utils.dataset_utils import get_rel2id, rel2id_optc, OPTC_DATASETS
+    include = rel2id_optc if cfg.dataset.name in OPTC_DATASETS else get_rel2id(cfg)
+    _, conn = init_database_connection(cfg)
+    procs = sorted(ctx["proc_set"])
+    shift = int(hours * NS_H)
+    rows = []
+    cur = conn.cursor()
+    try:
+        for start, end in ctx["attacks"]:
+            cur.execute("select * from event_table where timestamp_rec >= %s and timestamp_rec <= %s "
+                        "and (src_index_id = ANY(%s) or dst_index_id = ANY(%s)) order by timestamp_rec",
+                        (int(start), int(end), procs, procs))
+            for r in cur.fetchall():
+                if r[2] not in include:
+                    continue
+                rows.append((r[0], r[1], r[2], r[3], r[4], f"rh-{r[5]}", int(r[6]) - shift,
+                             -(2 * 10**9) - len(rows)))
+    finally:
+        cur.close()
+    rows.sort(key=lambda r: r[6])
+    log(f"[adversary] rehearsal: {len(rows)} attack-process events copied {hours} h earlier")
     return rows
 
 
@@ -359,4 +397,13 @@ def transform(cfg, rows, date):
         extra = [p for p in ctx["prime_rows"] if lo <= p[6] <= hi]
         if extra:
             out = sorted(out + extra, key=lambda r: r[6])
+    if ctx.get("rehearse_rows"):
+        lo, hi = rows[0][6], rows[-1][6]
+        extra = [p for p in ctx["rehearse_rows"] if lo <= p[6] <= hi]
+        if extra:
+            out = sorted(out + extra, key=lambda r: r[6])
+            ctx["n_rehearsed"] += len(extra)
+            from pidsmaker.utils.utils import log
+            log(f"[adversary] rehearsal: {len(extra)} copies landed on {date} (total {ctx['n_rehearsed']})")
+            _save(cfg, ctx)
     return out
