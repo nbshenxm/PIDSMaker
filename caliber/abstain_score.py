@@ -43,6 +43,7 @@ plain detector. Run-level interval: the scorer on each seed alone gives r_m;
 U = r + KAPPA sd_m(r_m)/sqrt(R).
 """
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -85,6 +86,14 @@ DILUTE = float(os.environ.get("CALIBER_DILUTE", "0"))   # adaptive dilution of a
 DILUTE_MODE = os.environ.get("CALIBER_DILUTE_MODE", "below")   # padding novelty: "below" or "typical"
 _ATTACK_MASK = None                                       # set by stream() when DILUTE > 0
 NOV_STAT = os.environ.get("CALIBER_NOV_STAT", "signmax")
+# Granularity of novelty evidence (2026-11-25): "id" counts a unit's novel interactions per partner identity;
+# "kind" adds the same count per partner KIND (namespace parent: directory / registry parent, remote address,
+# executable; paths normalized by masking GUIDs, hex identifiers and digit runs) as one more calibrated
+# component of the signmax scan (max of calibrated tails, recalibrated). A never-seen object has an untrained
+# representation, so many new objects touched by one behaviour are not separate evidence; the scan keeps
+# identity-level evidence and costs at most log(#components) nats (notes/2026-11-25_granularity_scan_theory.md).
+NOV_GROUP = os.environ.get("CALIBER_NOV_GROUP", "id")
+_KIND = None   # pd.Series node -> kind code, set by stream() when NOV_GROUP == "kind"
 COMBINE = os.environ.get("CALIBER_COMBINE", "lse")      # "lse" (rev. 8) or "sum" (rev. 7)
 # B_STAT (exploration, 2026-11-21): "max" (default: b is the unit's most surprising edge) or "signmax"
 # (b is the larger of that and a multilevel sign test over the unit's deduplicated interactions on the
@@ -279,6 +288,8 @@ def _variant():
         key += f"|b{B_SRC}"
     if B_STAT != "max":
         key += f"|bs{B_STAT}"
+    if NOV_GROUP != "id":
+        key += f"|grp{NOV_GROUP}"
     return "_" + hashlib.md5(key.encode()).hexdigest()[:8]
 
 
@@ -347,6 +358,53 @@ def _sign_counts(ref, gate, nov, thr):
     for L in LEVELS:
         out[L] = pd.Series((d["nov"].values > thr[L]).astype(np.int32)).groupby(
             [d["w"].values, d["node"].values]).sum()
+    o = pd.DataFrame(out)
+    o.index.names = ["w", "node"]
+    return o
+
+
+_GUID = re.compile(r"\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?")
+_HEXT = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{8,}(?![0-9A-Za-z])")
+_DIGS = re.compile(r"\d+")
+
+
+def partner_kind(meta):
+    """node id -> integer kind code: files and registry keys by normalized parent, sockets by remote
+    address, processes by normalized executable; nodes without a label keep their own identity."""
+    norm = lambda p: _DIGS.sub("#", _HEXT.sub("<h>", _GUID.sub("<g>", p)))
+    keys = []
+    for n, t, p in zip(meta["node"].astype(np.int64).values, meta["type"].astype(str).values,
+                       meta["path"].fillna("").astype(str).values):
+        if not p or p == "None":
+            keys.append(f"id:{n}")
+        elif t == "file":
+            q = norm(p.replace("\\", "/"))
+            keys.append("dir:" + (q.rsplit("/", 1)[0] if "/" in q else q))
+        elif t == "netflow":
+            keys.append("ip:" + re.sub(r":\d+$", "", p.split("->")[-1]))
+        elif t == "subject":
+            keys.append("exe:" + norm(p))
+        else:
+            keys.append(f"id:{n}")
+    codes = pd.factorize(pd.Series(keys))[0].astype(np.int64)
+    k = pd.Series(codes, index=meta["node"].astype(np.int64).values)
+    return k[~k.index.duplicated()]
+
+
+def _sign_counts_kind(ref, gate, nov, thr, kind):
+    """_sign_counts with interactions keyed by (partner kind, relation); unknown nodes keep identity."""
+    src = ref["srcnode"].values.astype(np.int64)[gate]
+    dst = ref["dstnode"].values.astype(np.int64)[gate]
+    ks = kind.reindex(src).fillna(-1).values.astype(np.int64)
+    kd = kind.reindex(dst).fillna(-1).values.astype(np.int64)
+    ks, kd = np.where(ks < 0, -1 - src, ks), np.where(kd < 0, -1 - dst, kd)
+    w, et, nv = ref["b"].values[gate], ref["edge_type"].values[gate], nov[gate]
+    d = pd.concat([pd.DataFrame({"w": w, "node": src, "partner": kd, "et": et, "nov": nv}),
+                   pd.DataFrame({"w": w, "node": dst, "partner": ks, "et": et, "nov": nv})],
+                  ignore_index=True).groupby(["w", "node", "partner", "et"], as_index=False)["nov"].max()
+    out = {"m": d.groupby(["w", "node"]).size()}
+    for L in LEVELS:
+        out[L] = pd.Series((d["nov"].values > thr[L]).astype(np.int32)).groupby([d["w"].values, d["node"].values]).sum()
     o = pd.DataFrame(out)
     o.index.names = ["w", "node"]
     return o
@@ -440,6 +498,12 @@ def bulk_novelty(rv, gv, nv, rt, gt, nt, uv_idx, ut_idx):
         pt = _alt_stat(rt, gt, nt, None, "max").reindex(ut_idx).fillna(0).values
         fp = tail_fn(pv)
         cv, ct = np.maximum(f(mv), fp(pv)), np.maximum(f(mt), fp(pt))
+        if NOV_GROUP == "kind" and _KIND is not None:
+            # the same count with interactions grouped by partner kind: one more calibrated component
+            kv_ = _mlv(_sign_counts_kind(rv, gv, nv, thr, _KIND).reindex(uv_idx).fillna(0))
+            kt_ = _mlv(_sign_counts_kind(rt, gt, nt, thr, _KIND).reindex(ut_idx).fillna(0))
+            fk = tail_fn(kv_)
+            cv, ct = np.maximum(cv, fk(kv_)), np.maximum(ct, fk(kt_))
         fc = tail_fn(cv)
         return fc(cv), fc(ct)
     return f(mv), f(mt)
@@ -590,7 +654,8 @@ def stream(artifact_dir, system, dataset, labels, seeds=(0, 1, 2), base_group=BA
     plain_v, plain_t = plain_unit_scores(plain_src)
     _, meta = data.labels_for(pl[seeds[0]], artifact_dir)
     rar = prevalence(rv, rt, meta, uv.index, ut.index)
-    global _ATTACK_MASK
+    global _ATTACK_MASK, _KIND
+    _KIND = partner_kind(meta) if NOV_GROUP == "kind" else None
     _ATTACK_MASK = np.asarray(unit_labels(ut, "entity_window", labels)).astype(bool) if DILUTE > 0 else None
     pooled = _score(seeds, A, P, plain_v, plain_t, rv, rt, uv, ut, rar)
     per = [_score((s,), A, P, plain_v, plain_t, rv, rt, uv, ut, rar) for s in seeds] if len(seeds) > 1 \
