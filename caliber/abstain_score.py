@@ -501,7 +501,17 @@ def bulk_novelty(rv, gv, nv, rt, gt, nt, uv_idx, ut_idx):
         if NOV_GROUP == "kind" and _KIND is not None:
             # the same count with interactions grouped by partner kind: one more calibrated component
             kv_ = _mlv(_sign_counts_kind(rv, gv, nv, thr, _KIND).reindex(uv_idx).fillna(0))
-            kt_ = _mlv(_sign_counts_kind(rt, gt, nt, thr, _KIND).reindex(ut_idx).fillna(0))
+            skt = _sign_counts_kind(rt, gt, nt, thr, _KIND).reindex(ut_idx).fillna(0)
+            if DILUTE > 0 and _ATTACK_MASK is not None:
+                # the same padding as for the object-level count: DILUTE x m familiar interactions of
+                # familiar kinds (raises m; "typical" also adds the null rate to each k_L)
+                skt = skt.copy()
+                m0 = skt.loc[_ATTACK_MASK, "m"].values
+                skt.loc[_ATTACK_MASK, "m"] = np.round(m0 * (1.0 + DILUTE))
+                if DILUTE_MODE == "typical":
+                    for L in LEVELS:
+                        skt.loc[_ATTACK_MASK, L] = skt.loc[_ATTACK_MASK, L].values + np.round(m0 * DILUTE * (1 - L))
+            kt_ = _mlv(skt)
             fk = tail_fn(kv_)
             cv, ct = np.maximum(cv, fk(kv_)), np.maximum(ct, fk(kt_))
         fc = tail_fn(cv)
