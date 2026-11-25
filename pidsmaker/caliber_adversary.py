@@ -49,6 +49,8 @@ host can perform; nothing deletes or edits recorded events of other principals.
       entity's history beyond CALIBER's 24 h lookback. Built once from the database, because
       construction reads one day at a time; copies land only on test days (a copy that would fall on an
       unrecorded or validation day is dropped; adversary.json records how many landed).
+      Combined with "host", the copies are issued by the same per-action hosts as the attack (staging
+      inside long-lived benign programs); the rehearsal windows do not join the hosts' ground truth.
 Keys can be combined. The spec enters the construction hash only when set (pipeline.py).
 """
 
@@ -342,6 +344,20 @@ def _host(ctx, direction, op, other):
     return hm.get(f"{direction}|{op}|{t}") or hm.get(f"{flip}|{op}|{t}") or ctx["host_fb"]
 
 
+def _hosted_copy(ctx, r):
+    """A rehearsal copy with the attack process's side re-attributed to its per-action host."""
+    src_node, src, op, dst_node, dst, ev, t, _id = r
+    procs = ctx["proc_set"]
+    h = _host(ctx, "out", op, dst) if src in procs else (_host(ctx, "in", op, src) if dst in procs else None)
+    if h is None:
+        return r
+    if src in procs:
+        src_node, src = h
+    else:
+        dst_node, dst = h
+    return (src_node, src, op, dst_node, dst, ev, t, _id)
+
+
 def transform(cfg, rows, date):
     """Transform one time-ordered chunk of event rows of `date` (8-tuples as in event_table)."""
     ctx = _CTX
@@ -400,6 +416,11 @@ def transform(cfg, rows, date):
     if ctx.get("rehearse_rows"):
         lo, hi = rows[0][6], rows[-1][6]
         extra = [p for p in ctx["rehearse_rows"] if lo <= p[6] <= hi]
+        if extra and ctx["hostmap"] is not None:
+            # combined with hosting, the rehearsal is issued by the same benign hosts as the attack
+            # (staging inside long-lived benign processes); its windows are not attack windows, so
+            # they are not added to the hosts' ground truth
+            extra = [_hosted_copy(ctx, p) for p in extra]
         if extra:
             out = sorted(out + extra, key=lambda r: r[6])
             ctx["n_rehearsed"] += len(extra)
