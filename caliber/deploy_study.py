@@ -417,8 +417,15 @@ def main():
                     help="review on S + kappa * sem over runs (rev. 7: 0, review on S)")
     args = ap.parse_args()
     cache = os.path.join(args.artifact_dir, "caliber", "cache")
-    members = data.group_manifests(data.load_manifests(
-        args.artifact_dir, args.system, args.dataset, args.group))[(args.system, args.dataset, args.group)]
+    groups = data.group_manifests(data.load_manifests(args.artifact_dir, args.system, args.dataset, args.group))
+    members = groups.get((args.system, args.dataset, args.group))
+    if not members and args.scorer != "ensemble":
+        # no default runs of this detector on this dataset: labels come from its density runs, as the
+        # abstain scorer itself falls back to them for the detector's score (abstain_score.stream)
+        from caliber import abstain_score
+        members = list(abstain_score.density_runs(args.artifact_dir, args.system, args.dataset).get("none", {}).values())
+    if not members:
+        raise KeyError((args.system, args.dataset, args.group))
     labels, meta = data.labels_for(members[0], args.artifact_dir)
     labels = _with_borrower(labels, members[0], args.artifact_dir)
     if args.scorer == "ensemble":
