@@ -34,6 +34,8 @@ class NodeTypePrediction(nn.Module):
     density_begin = EdgeTypePrediction.density_begin
     _accumulate = EdgeTypePrediction._accumulate
     density_end = EdgeTypePrediction.density_end
+    _fit_alt = EdgeTypePrediction._fit_alt
+    _novelty_alt = EdgeTypePrediction._novelty_alt
     _novelty = EdgeTypePrediction._novelty
 
     def attach_density_layer(self, layer):
@@ -102,4 +104,5 @@ class NodeTypePrediction(nn.Module):
                 out["entropy"] = -(lq.exp() * lq).sum(-1)
             if nov is not None:
                 out["novelty"], out["novelty_y"] = nov
+                out.update(getattr(self, "_alt_last", None) or {})
         return out

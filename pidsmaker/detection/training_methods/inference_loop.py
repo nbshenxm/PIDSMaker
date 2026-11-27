@@ -142,6 +142,9 @@ def test_edge_level(
     for c in ("novelty", "novelty_y"):                                             # CALIBER
         if c in results and results[c].numel() == len(edge_df):
             edge_df[c] = results[c].cpu().numpy().astype(np.float32)
+    for c in sorted(k for k in results if k.startswith("nalt_")):                  # CALIBER_DENS_ALT
+        if results[c].numel() == len(edge_df):
+            edge_df[c] = results[c].cpu().numpy().astype(np.float32)
 
     # Here is a checkpoint, which records all edge losses in the current time window
     time_interval = (
@@ -345,7 +348,7 @@ def test_node_level(
     csv_file = os.path.join(logs_dir, time_interval + ".csv")
 
     df = pd.DataFrame(node_list)
-    for c in ("entropy", "abstain", "novelty", "novelty_y"):                      # CALIBER
+    for c in ("entropy", "abstain", "novelty", "novelty_y") + tuple(sorted(k for k in results if k.startswith("nalt_"))):  # CALIBER
         if c in results and torch.is_tensor(results[c]) and results[c].numel() == len(df):
             df[c] = results[c].detach().cpu().numpy().astype(np.float32)
     df.to_csv(csv_file, sep=",", header=True, index=False, encoding="utf-8")

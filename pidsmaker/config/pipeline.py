@@ -83,6 +83,10 @@ def get_default_cfg(args):
     # CALIBER: training-feature density (novelty) column at inference, see
     # EdgeTypePrediction.density_begin. Enters the training hash only when set.
     cfg._density = bool(getattr(args, "density", False))
+    # CALIBER: alternative novelty densities as extra columns (--dens_alt single,diag,qda,knn,shr2,shr4)
+    cfg._dens_alt = (getattr(args, "dens_alt", "") or "").replace(" ", "")
+    if cfg._dens_alt:
+        os.environ["CALIBER_DENS_ALT"] = cfg._dens_alt
 
     cfg._restart_from_scratch = args.restart_from_scratch
     if cfg._restart_from_scratch:
@@ -232,6 +236,9 @@ def get_runtime_required_args(return_unknown_args=False, args=None):
                         help="CALIBER: JSON spec of gated online updates during test inference")
     parser.add_argument('--abstain', default="",
                         help="CALIBER: JSON spec of an abstention-trained edge-type decoder")
+    parser.add_argument('--dens_alt', default="",
+                        help="CALIBER: alternative novelty densities written as nalt_* columns "
+                             "(single, diag, qda, knn, shr2, shr4); with --density")
     parser.add_argument('--density', action="store_true",
                         help="CALIBER: write a novelty column (density of the decoder's hidden "
                              "features under the training events)")
@@ -375,6 +382,8 @@ def set_task_paths(cfg, subtask_concat_value=None):
             restart_values += ["abstain=" + cfg._abstain.replace(" ", "")]
         if task == "training" and getattr(cfg, "_density", False):  # CALIBER: novelty column
             restart_values += ["density=1"]
+            if getattr(cfg, "_dens_alt", ""):                        # CALIBER: alternative densities -> own runs
+                restart_values += ["densalt=" + cfg._dens_alt + ":" + os.environ.get("CALIBER_DENS_ALT_FROM", "3")]
         if subtask_concat_value is not None:
             if task == subtask_concat_value["subtask"]:
                 restart_values += [subtask_concat_value["concat_value"]]

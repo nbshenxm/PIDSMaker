@@ -272,7 +272,7 @@ def main(cfg):
 
         # Test
         if (epoch + 1) % 2 == 0 or epoch == 0:
-            fit_density(model, train_data, cfg, device)   # CALIBER: --density
+            fit_density(model, train_data, cfg, device, epoch=epoch)   # CALIBER: --density
             test_stats = inference_loop.main(
                 cfg=cfg,
                 model=model,
@@ -332,7 +332,7 @@ def main(cfg):
 
 
 @torch.no_grad()
-def fit_density(model, train_data, cfg, device):
+def fit_density(model, train_data, cfg, device, epoch=None):
     """CALIBER --density: one frozen pass over the training graphs, so that each objective that
     supports it can fit the density of its hidden features under the training events (used for
     the novelty column at the following evaluation)."""
@@ -343,7 +343,9 @@ def fit_density(model, train_data, cfg, device):
     start = timer()
     model.eval()
     model.reset_state()
+    from pidsmaker.objectives.predict_edge_type import dens_alt, DENS_ALT_FROM
     for o in objs:
+        o._alt_on = bool(dens_alt()) and (epoch is None or epoch >= DENS_ALT_FROM)   # CALIBER_DENS_ALT
         o.density_begin()
     for dataset in train_data:
         for g in dataset:

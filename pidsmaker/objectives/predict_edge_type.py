@@ -1,8 +1,29 @@
+import os
+
 import numpy as np
 import torch
 import torch.nn as nn
 
 from pidsmaker.utils.utils import compute_class_weights
+
+
+# CALIBER: alternative novelty densities (see the CALIBER_DENS_ALT docstring in scripts/caliber); unset = off
+def dens_alt():
+    """Variants requested with --dens_alt (pipeline sets CALIBER_DENS_ALT); read at use, not at import."""
+    return tuple(x for x in os.environ.get("CALIBER_DENS_ALT", "").split(",") if x)
+
+DENS_ALT_FROM = int(os.environ.get("CALIBER_DENS_ALT_FROM", "3"))
+KNN_BANK = int(os.environ.get("CALIBER_KNN_BANK", "20000"))
+KNN_K = int(os.environ.get("CALIBER_KNN_K", "10"))
+
+
+def _whiten(cov, rel):
+    """Inverse Cholesky factor and log-determinant term of cov + rel * mean variance * I."""
+    D = cov.shape[0]
+    eye = torch.eye(D, dtype=cov.dtype, device=cov.device)
+    cov = cov + (rel * cov.diagonal().mean() + 1e-8) * eye
+    L = torch.linalg.cholesky(cov)
+    return torch.linalg.solve_triangular(L, eye, upper=False), float(torch.log(L.diagonal()).sum())
 
 
 class EdgeTypePrediction(nn.Module):
@@ -65,6 +86,9 @@ class EdgeTypePrediction(nn.Module):
 
     def density_begin(self):
         self._collect, self._dens, self._acc = True, None, None
+        self._alt, self._alt_last = None, None
+        if not hasattr(self, "_alt_on"):
+            self._alt_on = False
 
     @torch.no_grad()
     def _accumulate(self, z, y):
@@ -78,6 +102,20 @@ class EdgeTypePrediction(nn.Module):
         a["n"].index_add_(0, y, torch.ones_like(y, dtype=torch.float64))
         a["s"].index_add_(0, y, z)
         a["S"] += z.T @ z
+        if getattr(self, "_alt_on", False):                       # CALIBER_DENS_ALT statistics
+            if "qda" in dens_alt():
+                if "Sk" not in a:
+                    a["Sk"] = torch.zeros(K, D, D, dtype=torch.float64, device=z.device)
+                for k in torch.unique(y).tolist():
+                    zk = z[y == k]
+                    a["Sk"][k] += zk.T @ zk
+            if "knn" in dens_alt():
+                zn = torch.nn.functional.normalize(z.float(), dim=1)
+                pri = torch.rand(len(zn), device=z.device)
+                if "bank" in a:
+                    zn, pri = torch.cat([a["bank"], zn]), torch.cat([a["pri"], pri])
+                keep = torch.topk(pri, min(KNN_BANK, len(pri))).indices
+                a["bank"], a["pri"] = zn[keep], pri[keep]
 
     @torch.no_grad()
     def density_end(self):
@@ -98,6 +136,58 @@ class EdgeTypePrediction(nn.Module):
         idx[cls] = torch.arange(len(cls), device=cov.device)
         self._dens = {"A": A, "mut": mu @ A.T, "logpi": torch.log(n / N), "idx": idx,
                       "const": 0.5 * D * float(np.log(2 * np.pi)) + float(torch.log(L.diagonal()).sum())}
+        if getattr(self, "_alt_on", False) and dens_alt():
+            self._alt = self._fit_alt(a, present, n, mu, N, D)
+
+    @torch.no_grad()
+    def _fit_alt(self, a, present, n, mu, N, D):
+        """Fitted parameters of each CALIBER_DENS_ALT variant (same training pass as the default)."""
+        cov0 = (a["S"] - (mu.T * n) @ mu) / N                     # shared within-type covariance, unshrunk
+        c2pi = 0.5 * D * float(np.log(2 * np.pi))
+        logpi = torch.log(n / N)
+        alt = {}
+        for v in dens_alt():
+            if v in ("shr2", "shr4"):
+                A, ld = _whiten(cov0, 10.0 ** -int(v[3:]))
+                alt[v] = ("mix", A, mu @ A.T, logpi, c2pi + ld)
+            elif v == "diag":
+                var = cov0.diagonal() + 1e-3 * cov0.diagonal().mean() + 1e-8
+                A = torch.diag(var.rsqrt())
+                alt[v] = ("mix", A, mu @ A.T, logpi, c2pi + 0.5 * float(torch.log(var).sum()))
+            elif v == "single":
+                m = a["s"].sum(0) / N
+                A, ld = _whiten(a["S"] / N - torch.outer(m, m), 1e-3)
+                alt[v] = ("mix", A, (m @ A.T)[None, :], torch.zeros(1, dtype=m.dtype, device=m.device), c2pi + ld)
+            elif v == "qda" and "Sk" in a:
+                comps = []
+                for j, k in enumerate(torch.nonzero(present).squeeze(1).tolist()):
+                    nk, mk = float(n[j]), mu[j]
+                    ck = a["Sk"][k] / nk - torch.outer(mk, mk)
+                    A, ld = _whiten((nk * ck + D * cov0) / (nk + D), 1e-3)
+                    comps.append((A, mk @ A.T, float(logpi[j]), c2pi + ld))
+                alt[v] = ("qda", comps)
+            elif v == "knn" and "bank" in a:
+                alt[v] = ("knn", a["bank"])
+        return alt
+
+    @torch.no_grad()
+    def _novelty_alt(self, z):
+        out = {}
+        for v, p in (self._alt or {}).items():
+            if p[0] == "mix":
+                _, A, mut, logpi, const = p
+                m2 = torch.cdist(z @ A.T, mut) ** 2
+                nov = -(torch.logsumexp(logpi - 0.5 * m2, dim=1) - const)
+            elif p[0] == "qda":
+                lp = torch.stack([lpk - 0.5 * ((z @ A.T - mt) ** 2).sum(1) - c for A, mt, lpk, c in p[1]], 1)
+                nov = -torch.logsumexp(lp, dim=1)
+            else:
+                zn = torch.nn.functional.normalize(z.float(), dim=1)
+                k = min(KNN_K, len(p[1]))
+                nov = torch.cat([torch.topk(torch.cdist(c, p[1]), k, dim=1, largest=False).values[:, -1]
+                                 for c in zn.split(4096)])
+            out["nalt_" + v] = nov.float()
+        return out
 
     @torch.no_grad()
     def _novelty(self, z, y):
@@ -108,6 +198,7 @@ class EdgeTypePrediction(nn.Module):
         j = d["idx"][y]
         m2_y = torch.where(j >= 0, m2.gather(1, j.clamp(min=0)[:, None]).squeeze(1),
                            m2.min(1).values)
+        self._alt_last = self._novelty_alt(z.detach().double()) if getattr(self, "_alt", None) else None
         return (-logp).float(), (0.5 * m2_y).float()
 
     def _abstain_forward(self, h, y, inference, class_weights):
@@ -187,6 +278,7 @@ class EdgeTypePrediction(nn.Module):
                     out["abstain"] = lp_m.exp()
                 if nov is not None:
                     out["novelty"], out["novelty_y"] = nov
+                    out.update(getattr(self, "_alt_last", None) or {})
             return out
 
         loss = self.loss_fn(h, edge_type, inference=inference, class_weights=class_weights)
@@ -204,4 +296,5 @@ class EdgeTypePrediction(nn.Module):
             out["entropy"] = ent
             if nov is not None:
                 out["novelty"], out["novelty_y"] = nov
+                out.update(getattr(self, "_alt_last", None) or {})
         return out
