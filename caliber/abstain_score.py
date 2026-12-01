@@ -111,6 +111,11 @@ def combine(b, nov, rar):
     """Unit score F from the three validation -log p signals."""
     return model_view(b, nov) + np.asarray(rar, np.float64)
 HIST = os.environ.get("CALIBER_HIST", "excess")
+# Novelty density model (App. "Sensitivity"): the --dens_alt runs write alternative densities as nalt_*
+# columns next to the default `novelty`. CALIBER_DENS_ALT_RUNS=1 evaluates those runs instead of the
+# standard density runs (which they never replace otherwise); CALIBER_NOV_COL picks the column read.
+DENS_ALT_RUNS = os.environ.get("CALIBER_DENS_ALT_RUNS", "0") == "1"
+NOV_COL = os.environ.get("CALIBER_NOV_COL", "novelty")
 
 
 def prevalence(rv, rt, meta, uv_idx, ut_idx, k=None):
@@ -182,6 +187,8 @@ def density_runs(artifact_dir, system, dataset):
         # runs that change the detector (training objective) or its training data are not the
         # standard detector of a seed (explorations: eval_joint.py, eval_contam.py select them)
         if any(a.startswith("--training.decoder.used_methods") for a in argv) or "--contaminate_day" in argv:
+            continue
+        if ("--dens_alt" in argv) != DENS_ALT_RUNS:      # density-alternative runs only when asked for
             continue
         sp = argv[argv.index("--abstain") + 1].replace(" ", "") if "--abstain" in argv else "none"
         out.setdefault(sp, {}).setdefault(m["seed"], m)
@@ -290,6 +297,8 @@ def _variant():
         key += f"|bs{B_STAT}"
     if NOV_GROUP != "id":
         key += f"|grp{NOV_GROUP}"
+    if DENS_ALT_RUNS or NOV_COL != "novelty":
+        key += f"|da{int(DENS_ALT_RUNS)}|{NOV_COL}"
     return "_" + hashlib.md5(key.encode()).hexdigest()[:8]
 
 
@@ -307,7 +316,7 @@ def _edge_stats(ms, split, with_abstain):
                 assert len(df) == len(ref) and (df["time"].values == ref["time"].values).all() \
                     and (df["srcnode"].values == ref["srcnode"].values).all(), "edge streams differ"
             q = df["loss"].values.astype(np.float32)
-            nov = df["novelty"].values.astype(np.float32)
+            nov = df[NOV_COL].values.astype(np.float32)
             ab = (df["abstain"].values > THR) if with_abstain else np.zeros(len(df), bool)
             if st is None:
                 st = {"all": ab.copy(), "any": ab.copy(), "q": q.astype(np.float64),
