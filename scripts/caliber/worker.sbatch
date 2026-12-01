@@ -49,6 +49,9 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # fewer fragmentation 
 LOCAL_SCRATCH="${TMPDIR:-/tmp}/caliber_edges_${JOB}"
 GPFS_SCRATCH="/fs1/projects/benchmarking_PIDS/sherwin_dir/caliber_scratch/${JOB}"
 LOCAL_MIN_GB="${LOCAL_MIN_GB:-150}"   # node /tmp is shared with other users: use it only when roomy
+# Datasets whose per-member edge CSVs outgrow a node's root disk (TRACE_E5 filled gpu3's 246 GB rootfs, which
+# also holds the slurmd spool, and drained the node on 2026-12-01): always use the fileset scratch for them.
+GPFS_ONLY_DATASETS="${GPFS_ONLY_DATASETS:-TRACE_E5}"
 trap 'rm -rf "${LOCAL_SCRATCH}" "${GPFS_SCRATCH}"' EXIT TERM INT
 # Do not start a task when the fileset is close to its file-count or block quota.
 MAX_FILES_FRAC="${MAX_FILES_FRAC:-0.85}"
@@ -110,7 +113,8 @@ while true; do
     read -r DB_HOST DB_PORT _ < "${DB_INFO}"
     log="${QUEUE}/logs/${name}.log"
     free_gb=$(df --output=avail -BG "${TMPDIR:-/tmp}" | tail -1 | tr -dc 0-9)
-    if (( ${free_gb:-0} >= LOCAL_MIN_GB )); then export CALIBER_EDGE_SCRATCH="${LOCAL_SCRATCH}"
+    if [[ " ${GPFS_ONLY_DATASETS} " == *" ${DATASET} "* ]]; then export CALIBER_EDGE_SCRATCH="${GPFS_SCRATCH}"
+    elif (( ${free_gb:-0} >= LOCAL_MIN_GB )); then export CALIBER_EDGE_SCRATCH="${LOCAL_SCRATCH}"
     else export CALIBER_EDGE_SCRATCH="${GPFS_SCRATCH}"; fi
     echo "[$(date)] START ${name} (log ${log}; scratch ${CALIBER_EDGE_SCRATCH}, node /tmp free ${free_gb}G)"
 
